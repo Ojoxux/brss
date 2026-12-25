@@ -1,0 +1,310 @@
+/// SQLite persistence for `brss`: users, sessions, feeds, entries and the FTS5 search index.
+namespace brss
+
+const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    password_hash TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    csrf_token TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feeds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    url TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL DEFAULT '',
+    site_url TEXT NOT NULL DEFAULT '',
+    etag TEXT NOT NULL DEFAULT '',
+    last_modified TEXT NOT NULL DEFAULT '',
+    last_fetched_at INTEGER NOT NULL DEFAULT 0,
+    last_status INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    refresh_interval_min INTEGER NOT NULL DEFAULT 30
+);
+CREATE TABLE IF NOT EXISTS entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+    guid TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    published_at INTEGER NOT NULL DEFAULT 0,
+    fetched_at INTEGER NOT NULL DEFAULT 0,
+    read INTEGER NOT NULL DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(feed_id, guid)
+);
+CREATE INDEX IF NOT EXISTS entries_feed_published ON entries(feed_id, published_at DESC, id DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(title, summary, content);
+CREATE TRIGGER IF NOT EXISTS entries_fts_ins AFTER INSERT ON entries BEGIN
+    INSERT INTO entries_fts(rowid, title, summary, content)
+    VALUES (new.id, new.title, new.summary, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS entries_fts_upd AFTER UPDATE OF title, summary, content ON entries BEGIN
+    DELETE FROM entries_fts WHERE rowid = old.id;
+    INSERT INTO entries_fts(rowid, title, summary, content)
+    VALUES (new.id, new.title, new.summary, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS entries_fts_del AFTER DELETE ON entries BEGIN
+    DELETE FROM entries_fts WHERE rowid = old.id;
+END;
+"""
+
+pub fn init_db() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+}
+
+@derive(sql.Row)
+pub struct UserRow {
+    pub id: i64,
+    pub password_hash: str,
+    pub salt: str,
+    pub created_at: i64,
+}
+
+@derive(sql.Row)
+pub struct SessionRow {
+    pub token_hash: str,
+    pub csrf_token: str,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+@derive(sql.Row)
+pub struct FeedRow {
+    pub id: i64,
+    pub url: str,
+    pub title: str,
+    pub site_url: str,
+    pub etag: str,
+    pub last_modified: str,
+    pub last_fetched_at: i64,
+    pub last_status: i64,
+    pub last_error: str,
+    pub refresh_interval_min: i64,
+}
+
+@derive(sql.Row)
+pub struct EntryListRow {
+    pub id: i64,
+    pub feed_id: i64,
+    pub title: str,
+    pub url: str,
+    pub summary: str,
+    pub published_at: i64,
+    pub read: bool,
+    pub starred: bool,
+    pub feed_title: str,
+}
+
+@derive(sql.Row)
+pub struct EntryFullRow {
+    pub id: i64,
+    pub feed_id: i64,
+    pub guid: str,
+    pub title: str,
+    pub url: str,
+    pub author: str,
+    pub summary: str,
+    pub content: str,
+    pub published_at: i64,
+    pub read: bool,
+    pub starred: bool,
+    pub feed_title: str,
+    pub feed_site_url: str,
+}
+
+@derive(sql.Row)
+pub struct CountRow {
+    pub feed_id: i64,
+    pub n: i64,
+}
+
+/// One parsed feed entry ready to upsert.
+pub struct NewEntry {
+    pub guid: str
+    pub url: str
+    pub title: str
+    pub author: str
+    pub summary: str
+    pub content: str
+    pub published_at: i64
+}
+
+pub enum EntryView {
+    All,
+    Unread,
+    Starred,
+}
+
+pub fn user_get() -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, password_hash, salt, created_at FROM users WHERE id = 1".query_opt<UserRow>()?
+}
+
+pub fn user_set_password(hash: str, salt: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO users(id, password_hash, salt, created_at) VALUES(1, $hash, $salt, $now)
+       ON CONFLICT(id) DO UPDATE SET password_hash = excluded.password_hash, salt = excluded.salt".exec()?
+}
+
+pub fn session_create(token_hash: str, csrf: str, now: i64, expires: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO sessions(token_hash, csrf_token, created_at, expires_at) VALUES($token_hash, $csrf, $now, $expires)".exec()?
+}
+
+pub fn session_get(token_hash: str, now: i64) -> Option<SessionRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT token_hash, csrf_token, created_at, expires_at FROM sessions
+       WHERE token_hash = $token_hash AND expires_at > $now".query_opt<SessionRow>()?
+}
+
+pub fn session_delete(token_hash: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM sessions WHERE token_hash = $token_hash".exec()?
+}
+
+pub fn session_prune(now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM sessions WHERE expires_at <= $now".exec()?
+}
+
+pub fn feed_list() -> Vec<FeedRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, url, title, site_url, etag, last_modified, last_fetched_at, last_status, last_error, refresh_interval_min
+       FROM feeds ORDER BY id".query_as<FeedRow>()?
+}
+
+pub fn feed_get(id: i64) -> Option<FeedRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, url, title, site_url, etag, last_modified, last_fetched_at, last_status, last_error, refresh_interval_min
+       FROM feeds WHERE id = $id".query_opt<FeedRow>()?
+}
+
+pub fn feed_add(url: str, title: str, site_url: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO feeds(url, title, site_url, last_fetched_at)
+       VALUES($url, $title, $site_url, 0)
+       ON CONFLICT(url) DO NOTHING".exec()?
+    sql"SELECT id FROM feeds WHERE url = $url".scalar<i64>()?
+}
+
+pub fn feed_remove(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM feeds WHERE id = $id".exec()?
+}
+
+pub fn feed_update_meta(id: i64, title: str, site_url: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE feeds SET title = $title, site_url = $site_url WHERE id = $id".exec()?
+}
+
+pub fn feed_record_fetch(
+    id: i64,
+    status: i64,
+    error: str,
+    etag: str,
+    last_modified: str,
+    now: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE feeds SET last_status = $status, last_error = $error, etag = $etag,
+       last_modified = $last_modified, last_fetched_at = $now WHERE id = $id".exec()?
+}
+
+pub fn entry_exists(feed_id: i64, guid: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM entries WHERE feed_id = $feed_id AND guid = $guid".scalar<i64>()? > 0i64
+}
+
+pub fn entry_upsert(feed_id: i64, move e: NewEntry, fetched_at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO entries(feed_id, guid, url, title, author, summary, content, published_at, fetched_at)
+       VALUES($feed_id, ${e.guid}, ${e.url}, ${e.title}, ${e.author}, ${e.summary}, ${e.content}, ${e.published_at}, $fetched_at)
+       ON CONFLICT(feed_id, guid) DO UPDATE SET
+         url = excluded.url,
+         title = excluded.title,
+         author = excluded.author,
+         summary = excluded.summary,
+         content = excluded.content,
+         published_at = CASE WHEN excluded.published_at != 0 THEN excluded.published_at ELSE entries.published_at END".exec()?
+}
+
+pub fn entry_list(filter: EntryView, feed_id: i64) -> Vec<EntryListRow> needs { sql.Db } fails { sql.Error } {
+    let q: sql.Query = if feed_id > 0i64 {
+        match filter {
+            .Unread => sql"SELECT e.id, e.feed_id, e.title, e.url, e.summary, e.published_at, e.read, e.starred, f.title AS feed_title
+                           FROM entries e JOIN feeds f ON f.id = e.feed_id
+                           WHERE e.feed_id = $feed_id AND e.read = 0
+                           ORDER BY e.published_at DESC, e.id DESC LIMIT 200",
+            .Starred => sql"SELECT e.id, e.feed_id, e.title, e.url, e.summary, e.published_at, e.read, e.starred, f.title AS feed_title
+                            FROM entries e JOIN feeds f ON f.id = e.feed_id
+                            WHERE e.feed_id = $feed_id AND e.starred = 1
+                            ORDER BY e.published_at DESC, e.id DESC LIMIT 200",
+            .All => sql"SELECT e.id, e.feed_id, e.title, e.url, e.summary, e.published_at, e.read, e.starred, f.title AS feed_title
+                        FROM entries e JOIN feeds f ON f.id = e.feed_id
+                        WHERE e.feed_id = $feed_id
+                        ORDER BY e.published_at DESC, e.id DESC LIMIT 200",
+        }
+    } else {
+        match filter {
+            .Unread => sql"SELECT e.id, e.feed_id, e.title, e.url, e.summary, e.published_at, e.read, e.starred, f.title AS feed_title
+                           FROM entries e JOIN feeds f ON f.id = e.feed_id
+                           WHERE e.read = 0 ORDER BY e.published_at DESC, e.id DESC LIMIT 200",
+            .Starred => sql"SELECT e.id, e.feed_id, e.title, e.url, e.summary, e.published_at, e.read, e.starred, f.title AS feed_title
+                            FROM entries e JOIN feeds f ON f.id = e.feed_id
+                            WHERE e.starred = 1 ORDER BY e.published_at DESC, e.id DESC LIMIT 200",
+            .All => sql"SELECT e.id, e.feed_id, e.title, e.url, e.summary, e.published_at, e.read, e.starred, f.title AS feed_title
+                        FROM entries e JOIN feeds f ON f.id = e.feed_id
+                        ORDER BY e.published_at DESC, e.id DESC LIMIT 200",
+        }
+    }
+    q.query_as<EntryListRow>()?
+}
+
+pub fn entry_get(id: i64) -> Option<EntryFullRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT e.id, e.feed_id, e.guid, e.title, e.url, e.author, e.summary, e.content, e.published_at, e.read, e.starred,
+              f.title AS feed_title, f.site_url AS feed_site_url
+       FROM entries e JOIN feeds f ON f.id = e.feed_id WHERE e.id = $id".query_opt<EntryFullRow>()?
+}
+
+pub fn entry_set_read(id: i64, read: bool) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE entries SET read = $read WHERE id = $id".exec()?
+}
+
+pub fn entry_set_starred(id: i64, starred: bool) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE entries SET starred = $starred WHERE id = $id".exec()?
+}
+
+pub fn unread_counts() -> Vec<CountRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT feed_id, count(*) AS n FROM entries WHERE read = 0 GROUP BY feed_id".query_as<CountRow>()?
+}
+
+/// Quote each whitespace-separated term as an FTS5 string so punctuation cannot break the query.
+pub fn fts_query(raw: str) -> str {
+    let out: str = ""
+    let terms = raw.split(" ")
+    let n: u64 = 0
+    for t in terms {
+        let term = t.trim()
+        if term.len() == 0 { continue }
+        if n > 0 { out.push(" ") }
+        out.push("\"")
+        for c: u32 in term.chars() {
+            if c == '"' { out.push("\"\"") } else { out.push_scalar(c) }
+        }
+        out.push("\"")
+        n += 1
+    }
+    out
+}
+
+pub fn search_entries(query: str, feed_id: i64) -> Vec<EntryListRow> needs { sql.Db } fails { sql.Error } {
+    let terms = fts_query(query)
+    if terms.len() == 0 { return Vec.new<EntryListRow>() }
+    let q: sql.Query = if feed_id > 0i64 {
+        sql"SELECT e.id, e.feed_id, e.title, e.url, e.summary, e.published_at, e.read, e.starred, f.title AS feed_title
+            FROM entries_fts JOIN entries e ON e.id = entries_fts.rowid JOIN feeds f ON f.id = e.feed_id
+            WHERE entries_fts MATCH $terms AND e.feed_id = $feed_id
+            ORDER BY e.published_at DESC, e.id DESC LIMIT 200"
+    } else {
+        sql"SELECT e.id, e.feed_id, e.title, e.url, e.summary, e.published_at, e.read, e.starred, f.title AS feed_title
+            FROM entries_fts JOIN entries e ON e.id = entries_fts.rowid JOIN feeds f ON f.id = e.feed_id
+            WHERE entries_fts MATCH $terms
+            ORDER BY e.published_at DESC, e.id DESC LIMIT 200"
+    }
+    q.query_as<EntryListRow>()?
+}

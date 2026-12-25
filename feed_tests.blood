@@ -1,0 +1,129 @@
+/// Feed parser tests for `brss` over inline RSS 2.0, Atom 1.0 and RSS 1.0 fixtures.
+namespace brss;
+
+test "rfc822 dates parse with GMT and numeric offsets" {
+    assert rfc822_to_secs("Thu, 01 Jan 2026 12:00:00 GMT") == .Some(1767268800i64)
+    assert rfc822_to_secs("Thu, 01 Jan 2026 14:00:00 +0200") == .Some(1767268800i64)
+    assert rfc822_to_secs("01 Jan 2026 12:00:00 -0000") == .Some(1767268800i64)
+    assert parse_date_any("2026-01-01T12:00:00Z") == 1767268800i64
+    assert rfc822_to_secs("not a date") is .None
+}
+
+test "RSS 2.0 parses channel metadata and items with CDATA and entities" {
+    let src = """
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+<channel>
+  <title>Example &amp; Co</title>
+  <link>https://example.com/</link>
+  <item>
+    <title>First &lt;post&gt;</title>
+    <link>https://example.com/1</link>
+    <guid>urn:uuid:1</guid>
+    <author>ada@example.com (Ada)</author>
+    <description><![CDATA[<p>Hello <b>world</b></p>]]></description>
+    <content:encoded><![CDATA[<p>Full body</p>]]></content:encoded>
+    <pubDate>Thu, 01 Jan 2026 12:00:00 GMT</pubDate>
+  </item>
+  <item>
+    <title>Second</title>
+    <link>https://example.com/2</link>
+    <description>plain summary</description>
+  </item>
+</channel>
+</rss>
+"""
+    let bytes = std.bytes.of_str(src)
+    let feed = match parse_feed(bytes.view_of()) {
+        .Ok(f) => f
+        .Err(_) => { assert false; ParsedFeed { title: "", site_url: "", items: [] } }
+    }
+    assert feed.title == "Example & Co"
+    assert feed.site_url == "https://example.com/"
+    assert feed.items.len() == 2u64
+    let first = feed.items[0]
+    assert first.title == "First <post>"
+    assert first.url == "https://example.com/1"
+    assert first.guid == "urn:uuid:1"
+    assert first.summary == "<p>Hello <b>world</b></p>"
+    assert first.content == "<p>Full body</p>"
+    assert first.published_at == 1767268800i64
+    let second = feed.items[1]
+    assert second.title == "Second"
+    assert second.guid == "https://example.com/2"
+    assert second.summary == "plain summary"
+    assert second.content == "plain summary"
+    assert second.published_at == 0i64
+}
+
+test "Atom 1.0 parses feed metadata, links, author name and dates" {
+    let src = """
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Atom Blog</title>
+  <link href="https://blog.example.com/" rel="alternate"/>
+  <link href="https://blog.example.com/feed.xml" rel="self"/>
+  <entry>
+    <title>Entry One</title>
+    <link href="https://blog.example.com/one" rel="alternate"/>
+    <id>tag:blog.example.com,2026:one</id>
+    <published>2026-01-01T12:00:00Z</published>
+    <updated>2026-01-02T00:00:00Z</updated>
+    <author><name>Grace</name></author>
+    <summary>short</summary>
+    <content type="html">&lt;p&gt;long&lt;/p&gt;</content>
+  </entry>
+</feed>
+"""
+    let bytes = std.bytes.of_str(src)
+    let feed = match parse_feed(bytes.view_of()) {
+        .Ok(f) => f
+        .Err(_) => { assert false; ParsedFeed { title: "", site_url: "", items: [] } }
+    }
+    assert feed.title == "Atom Blog"
+    assert feed.site_url == "https://blog.example.com/"
+    assert feed.items.len() == 1u64
+    let e = feed.items[0]
+    assert e.title == "Entry One"
+    assert e.url == "https://blog.example.com/one"
+    assert e.guid == "tag:blog.example.com,2026:one"
+    assert e.author == "Grace"
+    assert e.summary == "short"
+    assert e.content == "<p>long</p>"
+    assert e.published_at == 1767268800i64
+}
+
+test "RSS 1.0 RDF parses items and channel title" {
+    let src = """
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/">
+  <channel>
+    <title>RDF Feed</title>
+    <link>https://rdf.example.com/</link>
+  </channel>
+  <item rdf:about="https://rdf.example.com/1">
+    <title>RDF Item</title>
+    <link>https://rdf.example.com/1</link>
+    <description>rdf summary</description>
+  </item>
+</rdf:RDF>
+"""
+    let bytes = std.bytes.of_str(src)
+    let feed = match parse_feed(bytes.view_of()) {
+        .Ok(f) => f
+        .Err(_) => { assert false; ParsedFeed { title: "", site_url: "", items: [] } }
+    }
+    assert feed.title == "RDF Feed"
+    assert feed.items.len() == 1u64
+    assert feed.items[0].title == "RDF Item"
+    assert feed.items[0].url == "https://rdf.example.com/1"
+    assert feed.items[0].summary == "rdf summary"
+}
+
+test "malformed XML fails without trapping" {
+    let bad = std.bytes.of_str("<rss><channel><item><title>oops")
+    match parse_feed(bad.view_of()) {
+        .Ok(_) => assert false
+        .Err(_) => ()
+    }
+    let broken = std.bytes.of_str("<rss><channel><title>a & b</title></channel></rss>")
+    assert parse_feed(broken.view_of()) is .Ok
+}

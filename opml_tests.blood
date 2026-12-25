@@ -1,0 +1,47 @@
+/// OPML export/import tests for `brss`.
+namespace brss;
+
+test "opml export escapes attributes and import reads xmlUrl and title" {
+    let feeds: Vec<FeedRow> = Vec.new<FeedRow>()
+    feeds.push(FeedRow {
+        id: 1i64,
+        url: "https://a.example.com/feed.xml?x=1&y=2",
+        title: "A & \"B\"",
+        site_url: "https://a.example.com/",
+        etag: "",
+        last_modified: "",
+        last_fetched_at: 0i64,
+        last_status: 0i64,
+        last_error: "",
+        refresh_interval_min: 30i64,
+    })
+    feeds.push(FeedRow {
+        id: 2i64,
+        url: "https://b.example.com/rss",
+        title: "",
+        site_url: "",
+        etag: "",
+        last_modified: "",
+        last_fetched_at: 0i64,
+        last_status: 0i64,
+        last_error: "",
+        refresh_interval_min: 30i64,
+    })
+    let xml_text = opml_export(feeds)
+    assert xml_text.contains("xmlUrl=\"https://a.example.com/feed.xml?x=1&amp;y=2\"")
+    assert xml_text.contains("A &amp; &quot;B&quot;")
+    let parsed = opml_parse_urls(std.bytes.of_str(xml_text).view_of()) catch { _ => { assert false; Vec.new<OpmlFeed>() } }
+    assert parsed.len() == 2u64
+    assert parsed[0].url == "https://a.example.com/feed.xml?x=1&y=2"
+    assert parsed[0].title == "A & \"B\""
+    assert parsed[1].url == "https://b.example.com/rss"
+    assert parsed[1].title == "https://b.example.com/rss"
+}
+
+test "opml import rejects malformed XML" {
+    let rejected = match opml_parse_urls(std.bytes.of_str("<opml><body><outline").view_of()) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert rejected
+}

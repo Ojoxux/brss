@@ -1,0 +1,53 @@
+/// Refresh logic for `brss`: fetch feeds, upsert entries, record status and errors.
+namespace brss
+
+pub struct RefreshResult {
+    pub new_entries: u64,
+    pub error: str,
+}
+
+pub fn refresh_feed(feed_id: i64, now: i64) -> RefreshResult needs { http.Client, sql.Db } fails { sql.Error } {
+    let feed = match feed_get(feed_id)? {
+        .Some(f) => f
+        .None => return RefreshResult { new_entries: 0u64, error: "feed not found" },
+    }
+    match fetch_feed(feed.url, feed.etag, feed.last_modified) {
+        .NotModified { etag, last_modified } => {
+            feed_record_fetch(feed_id, 304i64, "", etag, last_modified, now)?
+            RefreshResult { new_entries: 0u64, error: "" }
+        },
+        .Failed { message } => {
+            feed_record_fetch(feed_id, 0i64, message.clone(), feed.etag.clone(), feed.last_modified.clone(), now)?
+            RefreshResult { new_entries: 0u64, error: message }
+        },
+        .Fetched { feed: parsed, etag, last_modified } => {
+            let title = if parsed.title.len() != 0 { parsed.title.clone() } else { feed.title.clone() }
+            let site_url = if parsed.site_url.len() != 0 { parsed.site_url.clone() } else { feed.site_url.clone() }
+            feed_update_meta(feed_id, title, site_url)?
+            let added = 0u64
+            for item in parsed.items {
+                if !entry_exists(feed_id, item.guid)? { added += 1u64 }
+                entry_upsert(feed_id, NewEntry {
+                    guid: item.guid.clone(),
+                    url: item.url.clone(),
+                    title: item.title.clone(),
+                    author: item.author.clone(),
+                    summary: item.summary.clone(),
+                    content: item.content.clone(),
+                    published_at: item.published_at,
+                }, now)?
+            }
+            feed_record_fetch(feed_id, 200i64, "", etag, last_modified, now)?
+            RefreshResult { new_entries: added, error: "" }
+        },
+    }
+}
+
+pub fn refresh_all(now: i64) -> u64 needs { http.Client, sql.Db } fails { sql.Error } {
+    let total = 0u64
+    for feed in feed_list()? {
+        let r = refresh_feed(feed.id, now)?
+        total += r.new_entries
+    }
+    total
+}

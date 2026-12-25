@@ -1,0 +1,36 @@
+/// HTTP fetching of one feed with conditional GET (ETag / Last-Modified), timeouts and a body cap.
+namespace brss
+
+pub const FEED_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+pub enum FetchOutcome {
+    NotModified { etag: str, last_modified: str },
+    Fetched { feed: ParsedFeed, etag: str, last_modified: str },
+    Failed { message: str },
+}
+
+pub fn feed_request(url: str, etag: str, last_modified: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 20_000u64, total_ms: 30_000u64, idle_ms: 20_000u64 })
+        .with_max_response_bytes(FEED_MAX_BYTES)
+    if etag.len() != 0 { req = req.with_header("If-None-Match", etag)? }
+    if last_modified.len() != 0 { req = req.with_header("If-Modified-Since", last_modified)? }
+    req
+}
+
+pub fn fetch_feed(url: str, etag: str, last_modified: str) -> FetchOutcome needs { http.Client } {
+    let req = feed_request(url, etag, last_modified) catch { _ => return FetchOutcome.Failed { message: "invalid header" } }
+    let resp = http.execute_with_redirects(req, http.RedirectConfig {}) catch {
+        err => return FetchOutcome.Failed { message: std.text.show(err) },
+    }
+    let new_etag = resp.header("etag") ?? etag
+    let new_lm = resp.header("last-modified") ?? last_modified
+    if resp.status == 304u16 {
+        return FetchOutcome.NotModified { etag: new_etag, last_modified: new_lm }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return FetchOutcome.Failed { message: "HTTP ${resp.status}" }
+    }
+    let parsed = parse_feed(resp.body.view_of()) catch { _ => return FetchOutcome.Failed { message: "malformed feed" } }
+    FetchOutcome.Fetched { feed: parsed, etag: new_etag, last_modified: new_lm }
+}

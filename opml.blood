@@ -1,0 +1,77 @@
+/// OPML 2.0 export and import for `brss` feed lists.
+namespace brss
+
+pub struct OpmlFeed {
+    pub url: str
+    pub title: str,
+}
+
+pub fn opml_export(feeds: Vec<FeedRow>) -> str {
+    let out = std.bytes.Bytes.with_capacity(feeds.len() * 128u64 + 160u64)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<opml version=\"2.0\">\n<head><title>brss</title></head>\n<body>\n")
+    for f in feeds {
+        let title = if f.title.len() != 0 { f.title.clone() } else { f.url.clone() }
+        out.push_str("  <outline type=\"rss\" text=\"")
+        xml.escape_attr(mut out, title.clone())
+        out.push_str("\" title=\"")
+        xml.escape_attr(mut out, title.clone())
+        out.push_str("\" xmlUrl=\"")
+        xml.escape_attr(mut out, f.url.clone())
+        out.push_str("\"")
+        if f.site_url.len() != 0 {
+            out.push_str(" htmlUrl=\"")
+            xml.escape_attr(mut out, f.site_url.clone())
+            out.push_str("\"")
+        }
+        out.push_str("/>\n")
+    }
+    out.push_str("</body>\n</opml>\n")
+    out.to_str() ?? ""
+}
+
+pub fn opml_parse_urls(bytes: [u8]) -> Result<Vec<OpmlFeed>, FeedError> {
+    let sc = xml.Scanner.new()
+    sc.push(bytes)
+    sc.finish()
+    let out: Vec<OpmlFeed> = []
+    let depth = 0i64
+    loop {
+        let step = sc.next() catch { _ => return Result.Err(FeedError.Malformed) }
+        match step {
+            .Eof => break,
+            .NeedMore => break,
+            .Token { token } => {
+                let buf = sc.buffer()
+                if token.kind is .StartTag { depth += 1i64 }
+                if token.kind is .EndTag {
+                    depth -= 1i64
+                    if depth < 0i64 { return Result.Err(FeedError.Malformed) }
+                }
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    let name = std.text.from_utf8_lossy(token.local(buf))
+                    if name == "outline" {
+                        let url: str = match token.attr(buf, "xmlUrl") {
+                            .Some(a) => a.value(buf)
+                            .None => match token.attr(buf, "xmlurl") {
+                                .Some(a) => a.value(buf)
+                                .None => "",
+                            },
+                        }
+                        if url.len() != 0 {
+                            let title: str = match token.attr(buf, "title") {
+                                .Some(a) => a.value(buf)
+                                .None => match token.attr(buf, "text") {
+                                    .Some(a) => a.value(buf)
+                                    .None => "",
+                                },
+                            }
+                            out.push(OpmlFeed { url, title })
+                        }
+                    }
+                }
+            },
+        }
+    }
+    if depth != 0i64 { return Result.Err(FeedError.Malformed) }
+    Result.Ok { value: out }
+}

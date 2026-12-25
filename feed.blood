@@ -1,0 +1,303 @@
+/// RSS 2.0, Atom 1.0 and RSS 1.0 (RDF) parsing over `pkg/xml`, producing [[ParsedFeed]] values
+/// with Unix-second timestamps.
+namespace brss
+
+pub enum FeedError {
+    Malformed,
+}
+
+pub struct ParsedItem {
+    pub guid: str
+    pub url: str
+    pub title: str
+    pub author: str
+    pub summary: str
+    pub content: str
+    pub published_at: i64
+}
+
+pub struct ParsedFeed {
+    pub title: str
+    pub site_url: str
+    pub items: Vec<ParsedItem>,
+}
+
+priv enum CaptureField {
+    Title,
+    Link,
+    Guid,
+    Summary,
+    Content,
+    Author,
+    AuthorName,
+    Date,
+    Published,
+    Updated,
+}
+
+priv struct Capture {
+    active: bool = false,
+    field: CaptureField = CaptureField.Title,
+    depth: u64 = 0u64,
+    text: str = "",
+}
+
+priv struct ItemBuilder {
+    guid: str = "",
+    url: str = "",
+    title: str = "",
+    author: str = "",
+    author_name: str = "",
+    summary: str = "",
+    content: str = "",
+    published_at: i64 = 0i64,
+    updated_at: i64 = 0i64,
+}
+
+priv struct ParseState {
+    depth: u64 = 0u64,
+    cap: Capture,
+    item: ItemBuilder,
+    item_active: bool = false,
+    item_depth: u64 = 0u64,
+    feed_title: str = "",
+    feed_link: str = "",
+    items: Vec<ParsedItem>,
+}
+
+priv fn capture_field_of(name: str) -> Option<CaptureField> {
+    if name == "title" { return .Some(CaptureField.Title) }
+    if name == "link" { return .Some(CaptureField.Link) }
+    if name == "guid" || name == "id" { return .Some(CaptureField.Guid) }
+    if name == "description" || name == "summary" { return .Some(CaptureField.Summary) }
+    if name == "content" || name == "encoded" { return .Some(CaptureField.Content) }
+    if name == "author" || name == "creator" { return .Some(CaptureField.Author) }
+    if name == "name" { return .Some(CaptureField.AuthorName) }
+    if name == "pubDate" || name == "date" { return .Some(CaptureField.Date) }
+    if name == "published" { return .Some(CaptureField.Published) }
+    if name == "updated" { return .Some(CaptureField.Updated) }
+    .None
+}
+
+pub fn parse_date_any(raw: str) -> i64 {
+    let s = raw.trim()
+    let ts = std.time.parse_rfc3339(s) catch { _ => return rfc822_to_secs(s) ?? 0i64 }
+    ts.ns / 1_000_000_000i64
+}
+
+priv fn month_number(name: str) -> Option<u8> {
+    let m = name.ascii_lower_str()
+    if m == "jan" { return .Some(1u8) }
+    if m == "feb" { return .Some(2u8) }
+    if m == "mar" { return .Some(3u8) }
+    if m == "apr" { return .Some(4u8) }
+    if m == "may" { return .Some(5u8) }
+    if m == "jun" { return .Some(6u8) }
+    if m == "jul" { return .Some(7u8) }
+    if m == "aug" { return .Some(8u8) }
+    if m == "sep" { return .Some(9u8) }
+    if m == "oct" { return .Some(10u8) }
+    if m == "nov" { return .Some(11u8) }
+    if m == "dec" { return .Some(12u8) }
+    .None
+}
+
+/// Parses RFC 822 / RFC 2822 dates such as `Tue, 01 Jan 2026 12:00:00 +0000`.
+pub fn rfc822_to_secs(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.len() == 0 { return .None }
+    let rest = if s.contains(",") {
+        let comma = std.text.find_byte_in(s, 0u64, s.len(), ',')
+        if comma < s.len() { s[comma + 1u64..s.len()].trim() } else { s }
+    } else { s }
+    let words: Vec<str> = []
+    for w in rest.split(" ") {
+        let t = w.trim()
+        if t.len() != 0 { words.push(t.clone()) }
+    }
+    if words.len() < 4u64 { return .None }
+    let day: u64 = std.num.parse_u64(words[0]) catch { _ => return .None }
+    let month_u8: u8 = month_number(words[1]) ?? return .None
+    let year_raw: u64 = std.num.parse_u64(words[2]) catch { _ => return .None }
+    let year: i32 = if words[2].len() <= 2u64 {
+        if year_raw >= 50u64 { (1900u64 + year_raw).to_i32() } else { (2000u64 + year_raw).to_i32() }
+    } else {
+        year_raw.to_i32()
+    }
+    let date = std.time.date(year, std.time.Month(month_u8), std.time.Day(day.to_u8())) catch { _ => return .None }
+    let hms: Vec<str> = []
+    for p in words[3].split(":") {
+        let t = p.trim()
+        if t.len() != 0 { hms.push(t.clone()) }
+    }
+    if hms.len() < 3u64 { return .None }
+    let hour: i64 = (std.num.parse_u64(hms[0]) catch { _ => return .None }).to_i64()
+    let minute: i64 = (std.num.parse_u64(hms[1]) catch { _ => return .None }).to_i64()
+    let second: i64 = (std.num.parse_u64(hms[2]) catch { _ => return .None }).to_i64()
+    let offset: i64 = if words.len() >= 5u64 { tz_offset_secs(words[4]) } else { 0i64 }
+    let days: i64 = std.time.days_from_civil(date)
+    .Some(days * 86400i64 + hour * 3600i64 + minute * 60i64 + second - offset)
+}
+
+priv fn tz_offset_secs(tz: str) -> i64 {
+    let t = tz.trim().ascii_upper_str()
+    if t == "GMT" || t == "UT" || t == "UTC" || t == "Z" { return 0i64 }
+    if t.len() != 5u64 { return 0i64 }
+    let sign: i64 = if t.byte(0) == '-' { -1i64 } else { 1i64 }
+    let hh: i64 = (std.num.parse_u64(t[1u64..3u64]) catch { _ => return 0i64 }).to_i64()
+    let mm: i64 = (std.num.parse_u64(t[3u64..5u64]) catch { _ => return 0i64 }).to_i64()
+    sign * (hh * 3600i64 + mm * 60i64)
+}
+
+priv fn attr_value(token: xml.Token, buf: [u8], name: str) -> Option<str> {
+    match token.attr(buf, name) {
+        .Some(a) => .Some(a.value(buf))
+        .None => .None
+    }
+}
+
+priv fn handle_link(mut st: ParseState, token: xml.Token, buf: [u8], depth: u64) {
+    match attr_value(token, buf, "href") {
+        .Some(href) => {
+            if href.len() == 0 { return }
+            let rel = attr_value(token, buf, "rel") ?? "alternate"
+            if st.item_active {
+                if st.item.url.len() == 0 && (rel == "alternate" || rel.len() == 0) {
+                    st.item.url = href
+                }
+            } else if st.feed_link.len() == 0 && (rel == "alternate" || rel.len() == 0) {
+                st.feed_link = href
+            }
+        }
+        .None => {
+            if !st.cap.active && ((st.item_active && st.item.url.len() == 0) || (!st.item_active && st.feed_link.len() == 0)) {
+                st.cap.active = true
+                st.cap.field = CaptureField.Link
+                st.cap.depth = depth
+                st.cap.text = ""
+            }
+        }
+    }
+}
+
+priv fn finish_capture(mut st: ParseState) {
+    let field = st.cap.field
+    let text = st.cap.text.trim()
+    st.cap.active = false
+    st.cap.text = ""
+    if st.item_active {
+        match field {
+            .Title => if st.item.title.len() == 0 { st.item.title = text.clone() },
+            .Link => if st.item.url.len() == 0 { st.item.url = text.clone() },
+            .Guid => if st.item.guid.len() == 0 { st.item.guid = text.clone() },
+            .Summary => if st.item.summary.len() == 0 { st.item.summary = text.clone() },
+            .Content => if st.item.content.len() == 0 { st.item.content = text.clone() },
+            .Author => if st.item.author.len() == 0 { st.item.author = text.clone() },
+            .AuthorName => if st.item.author_name.len() == 0 { st.item.author_name = text.clone() },
+            .Date => if st.item.published_at == 0i64 { st.item.published_at = parse_date_any(text) },
+            .Published => if st.item.published_at == 0i64 { st.item.published_at = parse_date_any(text) },
+            .Updated => if st.item.updated_at == 0i64 { st.item.updated_at = parse_date_any(text) },
+        }
+    } else {
+        match field {
+            .Title => if st.feed_title.len() == 0 { st.feed_title = text.clone() },
+            .Link => if st.feed_link.len() == 0 { st.feed_link = text.clone() },
+            _ => (),
+        }
+    }
+}
+
+priv fn finish_item(mut st: ParseState) {
+    st.item_active = false
+    let built = move st.item
+    st.item = ItemBuilder {}
+    let title = if built.title.len() != 0 { built.title.clone() } else { built.summary.clone() }
+    let url = built.url.clone()
+    let guid = if built.guid.len() != 0 { built.guid.clone() } else if url.len() != 0 { url.clone() } else { title.clone() }
+    let author = if built.author_name.len() != 0 { built.author_name.clone() } else { built.author.clone() }
+    let content = if built.content.len() != 0 { built.content.clone() } else { built.summary.clone() }
+    let summary = if built.summary.len() != 0 { built.summary.clone() } else { built.content.clone() }
+    let published_at = if built.published_at != 0i64 { built.published_at } else { built.updated_at }
+    st.items.push(ParsedItem { guid, url, title, author, summary, content, published_at })
+}
+
+pub fn parse_feed(bytes: [u8]) -> Result<ParsedFeed, FeedError> {
+    let sc = xml.Scanner.new()
+    sc.push(bytes)
+    sc.finish()
+    let st = ParseState {
+        depth: 0u64,
+        cap: Capture {},
+        item: ItemBuilder {},
+        item_active: false,
+        item_depth: 0u64,
+        feed_title: "",
+        feed_link: "",
+        items: Vec.new<ParsedItem>(),
+    }
+    loop {
+        let step = sc.next() catch { _ => return Result.Err(FeedError.Malformed) }
+        match step {
+            .Eof => break,
+            .NeedMore => break,
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name = std.text.from_utf8_lossy(token.local(buf))
+                        st.depth += 1u64
+                        let depth = st.depth
+                        if name == "item" || name == "entry" {
+                            st.item = ItemBuilder {}
+                            st.item_active = true
+                            st.item_depth = depth
+                        } else if name == "link" {
+                            handle_link(mut st, token, buf, depth)
+                        } else {
+                            match capture_field_of(name) {
+                                .Some(field) => {
+                                    if !st.cap.active {
+                                        st.cap.active = true
+                                        st.cap.field = field
+                                        st.cap.depth = depth
+                                        st.cap.text = ""
+                                    }
+                                }
+                                .None => (),
+                            }
+                        }
+                    },
+                    .EmptyTag => {
+                        let name = std.text.from_utf8_lossy(token.local(buf))
+                        if name == "link" {
+                            handle_link(mut st, token, buf, st.depth + 1u64)
+                        }
+                    },
+                    .EndTag => {
+                        let depth = st.depth
+                        if st.depth > 0u64 { st.depth -= 1u64 }
+                        if st.cap.active && st.cap.depth == depth {
+                            finish_capture(mut st)
+                        }
+                        if st.item_active && st.item_depth == depth {
+                            finish_item(mut st)
+                        }
+                    },
+                    .Text => {
+                        if st.cap.active {
+                            st.cap.text.push(xml.decode(token.content(buf)))
+                        }
+                    },
+                    .Cdata => {
+                        if st.cap.active {
+                            st.cap.text.push(std.text.from_utf8_lossy(token.content(buf)))
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    if st.depth != 0u64 { return Result.Err(FeedError.Malformed) }
+    Result.Ok { value: ParsedFeed { title: st.feed_title.clone(), site_url: st.feed_link.clone(), items: move st.items } }
+}

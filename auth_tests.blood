@@ -1,0 +1,70 @@
+/// Auth tests for `brss`: Argon2id hashing, session lifecycle, CSRF, cookies and login limiting.
+namespace brss;
+
+test "passwords hash with Argon2id and verify only the right password" {
+    provide { std.sys.Random.Live } {
+        let h = match hash_password("correct horse") {
+            .Ok(v) => v
+            .Err(_) => { assert false; PasswordHash { hash_hex: "", salt_hex: "" } }
+        }
+        assert h.hash_hex.len() == 64u64
+        assert h.salt_hex.len() == 32u64
+        assert verify_password("correct horse", h.hash_hex, h.salt_hex)
+        assert !verify_password("wrong horse", h.hash_hex, h.salt_hex)
+        assert !verify_password("correct horse", "zz", h.salt_hex)
+    }
+}
+
+test "sessions create, lookup by token, and expire" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_db()?
+        let s = match create_session(1000i64)? {
+            .Some(v) => v
+            .None => { assert false; CreatedSession { token: "", csrf: "" } }
+        }
+        assert s.token.len() == 64u64
+        assert s.csrf.len() == 64u64
+        assert s.token != s.csrf
+        match session_lookup(s.token, 1001i64)? {
+            .Some(row) => assert row.csrf_token == s.csrf
+            .None => assert false
+        }
+        assert session_lookup(s.token, 1000i64 + SESSION_TTL_SECS + 1i64)? is .None
+        assert session_lookup("not-a-token", 1001i64)? is .None
+        assert csrf_matches(s.csrf, s.csrf)
+        assert !csrf_matches(s.csrf, s.token)
+    }
+}
+
+test "cookie formatting and parsing round-trip the session token" {
+    let c = cookie_value("tok123", true) ?? ""
+    assert c.contains("brss_session=tok123")
+    assert c.contains("HttpOnly")
+    assert c.contains("Secure")
+    assert c.contains("SameSite=Lax")
+    assert session_from_cookie(.Some(c.clone())) == .Some("tok123")
+    let insecure = cookie_value("tok123", false) ?? ""
+    assert !insecure.contains("Secure")
+    assert session_from_cookie(.Some("other=1; brss_session=abc; x=2")) == .Some("abc")
+    assert session_from_cookie(.None) is .None
+    let cleared = clear_cookie_value(false) ?? ""
+    assert cleared.contains("Max-Age=0")
+}
+
+test "login limiter blocks after repeated failures and clears on success" {
+    let lim = LoginLimiter {}
+    assert !limiter_blocked(mut lim, 100i64)
+    limiter_record_failure(mut lim, 100i64)
+    limiter_record_failure(mut lim, 100i64)
+    limiter_record_failure(mut lim, 100i64)
+    limiter_record_failure(mut lim, 100i64)
+    assert !limiter_blocked(mut lim, 100i64)
+    limiter_record_failure(mut lim, 100i64)
+    assert limiter_blocked(mut lim, 100i64)
+    assert limiter_blocked(mut lim, 100i64 + LOGIN_BLOCK_SECS - 1i64)
+    assert !limiter_blocked(mut lim, 100i64 + LOGIN_BLOCK_SECS)
+    assert lim.failures == 0u64
+    limiter_record_failure(mut lim, 200i64)
+    limiter_record_success(mut lim)
+    assert !limiter_blocked(mut lim, 200i64) && lim.failures == 0u64
+}

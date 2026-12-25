@@ -1,0 +1,129 @@
+/// Password hashing (Argon2id), session tokens, CSRF checks and login rate limiting for `brss`.
+namespace brss
+
+pub const SESSION_COOKIE: str = "brss_session"
+pub const SESSION_TTL_SECS: i64 = 30i64 * 86400i64
+
+priv const ARGON2_MEM_KIB: u32 = 19_456u32
+priv const ARGON2_ITERATIONS: u32 = 2u32
+priv const ARGON2_PARALLELISM: u32 = 1u32
+priv const ARGON2_OUT_LEN: u64 = 32u64
+
+pub enum AuthError {
+    Crypto,
+}
+
+pub struct PasswordHash {
+    pub hash_hex: str
+    pub salt_hex: str,
+}
+
+pub struct CreatedSession {
+    pub token: str,
+    pub csrf: str,
+}
+
+pub struct LoginLimiter {
+    pub failures: u64 = 0u64,
+    pub blocked_until: i64 = 0i64,
+}
+
+pub const MAX_LOGIN_FAILURES: u64 = 5u64
+pub const LOGIN_BLOCK_SECS: i64 = 60i64
+
+pub fn hash_password(password: str) -> Result<PasswordHash, AuthError> needs { std.sys.Random } {
+    let salt: Vec<u8> = std.sys.Random.bytes(16u64) catch { _ => return Result.Err(AuthError.Crypto) }
+    let pb: [u8] = password
+    let derived: Vec<u8> = std.crypto.argon2id(pb, salt.view_of(), ARGON2_MEM_KIB, ARGON2_ITERATIONS, ARGON2_PARALLELISM, ARGON2_OUT_LEN) catch {
+        _ => return Result.Err(AuthError.Crypto),
+    }
+    Result.Ok { value: PasswordHash { hash_hex: std.enc.hex_str(derived.view_of()), salt_hex: std.enc.hex_str(salt.view_of()) } }
+}
+
+pub fn verify_password(password: str, hash_hex: str, salt_hex: str) -> bool {
+    let salt: Vec<u8> = std.enc.hex_decode_vec(salt_hex) catch { _ => return false }
+    let want: Vec<u8> = std.enc.hex_decode_vec(hash_hex) catch { _ => return false }
+    let pb: [u8] = password
+    let derived: Vec<u8> = std.crypto.argon2id(pb, salt.view_of(), ARGON2_MEM_KIB, ARGON2_ITERATIONS, ARGON2_PARALLELISM, ARGON2_OUT_LEN) catch {
+        _ => return false,
+    }
+    if derived.len() != want.len() { return false }
+    std.crypto.ct_eq(derived.view_of(), want.view_of())
+}
+
+pub fn new_token() -> Option<str> needs { std.sys.Random } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(32u64) catch { _ => return .None }
+    .Some(std.enc.hex_str(bytes.view_of()))
+}
+
+pub fn token_hash(token: str) -> str {
+    let tb: [u8] = token
+    std.enc.hex_32(std.hash.blake3(tb))
+}
+
+pub fn create_session(now: i64) -> Option<CreatedSession> needs { std.sys.Random, sql.Db } fails { sql.Error } {
+    let token = new_token() ?? return .None
+    let csrf = new_token() ?? return .None
+    session_create(token_hash(token), csrf.clone(), now, now + SESSION_TTL_SECS)?
+    .Some(CreatedSession { token, csrf })
+}
+
+pub fn session_lookup(token: str, now: i64) -> Option<SessionRow> needs { sql.Db } fails { sql.Error } {
+    session_get(token_hash(token), now)?
+}
+
+pub fn csrf_matches(expected: str, given: str) -> bool {
+    let a: [u8] = expected
+    let b: [u8] = given
+    std.crypto.ct_eq(a, b)
+}
+
+pub fn cookie_value(token: str, secure: bool) -> Option<str> {
+    let opts = http.CookieOptions {
+        http_only: true,
+        secure,
+        same_site: http.SameSite.Lax,
+        path: "/",
+        max_age: Option.Some(SESSION_TTL_SECS.to_u64()),
+    }
+    http.Cookie.format(SESSION_COOKIE, token, opts)
+}
+
+pub fn clear_cookie_value(secure: bool) -> Option<str> {
+    let opts = http.CookieOptions {
+        http_only: true,
+        secure,
+        same_site: http.SameSite.Lax,
+        path: "/",
+        max_age: Option.Some(0u64),
+    }
+    http.Cookie.format(SESSION_COOKIE, "", opts)
+}
+
+pub fn session_from_cookie(cookie_header: Option<str>) -> Option<str> {
+    match cookie_header {
+        .Some(h) => http.Cookie.get(h, SESSION_COOKIE)
+        .None => .None,
+    }
+}
+
+pub fn limiter_blocked(mut lim: LoginLimiter, now: i64) -> bool {
+    if lim.blocked_until > now { return true }
+    if lim.blocked_until != 0i64 && lim.blocked_until <= now {
+        lim.blocked_until = 0i64
+        lim.failures = 0u64
+    }
+    false
+}
+
+pub fn limiter_record_failure(mut lim: LoginLimiter, now: i64) {
+    lim.failures += 1u64
+    if lim.failures >= MAX_LOGIN_FAILURES {
+        lim.blocked_until = now + LOGIN_BLOCK_SECS
+    }
+}
+
+pub fn limiter_record_success(mut lim: LoginLimiter) {
+    lim.failures = 0u64
+    lim.blocked_until = 0i64
+}

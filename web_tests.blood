@@ -1,0 +1,138 @@
+/// Loopback HTTP tests for the `brss` app: auth, inbox, feed add/refresh, search, OPML, CSRF.
+namespace brss;
+
+priv const WEB_RSS: str = """
+<rss version="2.0"><channel>
+  <title>Stubbed Feed</title>
+  <link>https://stub.example.com/</link>
+  <item>
+    <title>Hello Stub</title>
+    <link>https://stub.example.com/1</link>
+    <guid>stub-1</guid>
+    <description>stub summary</description>
+    <pubDate>Thu, 01 Jan 2026 12:00:00 GMT</pubDate>
+  </item>
+</channel></rss>
+"""
+
+priv fn resp_text(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => std.text.from_utf8_lossy(v.view_of())
+        _ => "",
+    }
+}
+
+priv fn extract_csrf(page_html: str) -> str {
+    let marker = "name=\"csrf\" value=\""
+    let p = try { std.text.split_once(page_html, marker)? } catch { std.NotFound { .. } => return "" }
+    let q = try { std.text.split_once(p.after, "\"")? } catch { std.NotFound { .. } => return "" }
+    q.before.clone()
+}
+
+priv fn cookie_header_from(resp: http.Response) -> str {
+    let set_cookie = resp.header("set-cookie") ?? return ""
+    let token = http.Cookie.get(set_cookie, SESSION_COOKIE) ?? return ""
+    "Cookie: brss_session=${token}\r\n"
+}
+
+test "healthz, auth redirect, login, logout and CSRF rejection" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, http.Client.Stub(.empty()) } {
+        init_db()?
+        provide { App(AppConfig {}) } {
+            let h = http.call(.Get, "/healthz")
+            assert h.status == 200u16 && resp_text(h) == "ok\n"
+
+            let anon = http.call(.Get, "/")
+            assert anon.status == 302u16
+            assert anon.header("location") == .Some("/login")
+
+            let h_pw = match hash_password("password123") {
+                .Ok(v) => v
+                .Err(_) => { assert false; PasswordHash { hash_hex: "", salt_hex: "" } }
+            }
+            user_set_password(h_pw.hash_hex, h_pw.salt_hex, 100i64)?
+
+            let bad = http.call(.Post, "/login", "Content-Type: application/x-www-form-urlencoded\r\n", "password=nope")
+            assert bad.status == 200u16 && resp_text(bad).contains("Wrong password")
+
+            let ok = http.call(.Post, "/login", "Content-Type: application/x-www-form-urlencoded\r\n", "password=password123")
+            assert ok.status == 302u16
+            let cookie = cookie_header_from(ok)
+            assert cookie.starts_with("Cookie: brss_session=")
+
+            let inbox = http.call(.Get, "/", cookie)
+            assert inbox.status == 200u16
+            let body = resp_text(inbox)
+            assert body.contains("brss")
+            let csrf = extract_csrf(body)
+            assert csrf.len() == 64u64
+
+            let bad_csrf = http.call(.Post, "/feeds", "${cookie}Content-Type: application/x-www-form-urlencoded\r\n", "csrf=wrong&url=https%3A%2F%2Fx.example%2Ffeed.xml")
+            assert bad_csrf.status == 403u16
+
+            let out = http.call(.Post, "/logout", "${cookie}Content-Type: application/x-www-form-urlencoded\r\n", "csrf=${csrf}")
+            assert out.status == 302u16
+            assert out.header("location") == .Some("/login")
+            let after = http.call(.Get, "/", cookie)
+            assert after.status == 302u16
+        }
+    }
+}
+
+test "add feed, refresh through stub, list entries, mark read/star, search and OPML export" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, http.Client.Stub(.empty()) } {
+        init_db()?
+        let h_pw = match hash_password("password123") {
+            .Ok(v) => v
+            .Err(_) => { assert false; PasswordHash { hash_hex: "", salt_hex: "" } }
+        }
+        user_set_password(h_pw.hash_hex, h_pw.salt_hex, 100i64)?
+        provide { App(AppConfig {}) } {
+            let login = http.call(.Post, "/login", "Content-Type: application/x-www-form-urlencoded\r\n", "password=password123")
+            let cookie = cookie_header_from(login)
+            let inbox = http.call(.Get, "/", cookie)
+            let csrf = extract_csrf(resp_text(inbox))
+            http.ClientStubCtrl.on_get("/feed.xml", 200, WEB_RSS)
+            let added = http.call(.Post, "/feeds", "${cookie}Content-Type: application/x-www-form-urlencoded\r\n", "csrf=${csrf}&url=https%3A%2F%2Fstub.example.com%2Ffeed.xml")
+            assert added.status == 302u16
+            let feeds = feed_list()?
+            assert feeds.len() == 1u64
+            assert feeds[0].title == "Stubbed Feed"
+
+            let list_page = http.call(.Get, "/", cookie)
+            let body = resp_text(list_page)
+            assert body.contains("Hello Stub")
+            let entry = entry_list(.All, 0i64)?[0]
+
+            let detail = http.call(.Get, "/entry/${entry.id}", cookie)
+            assert detail.status == 200u16
+            assert resp_text(detail).contains("stub summary")
+            assert entry_list(.All, 0i64)?[0].read
+
+            let star = http.call(.Post, "/entry/${entry.id}/star", "${cookie}Content-Type: application/x-www-form-urlencoded\r\n", "csrf=${csrf}&starred=1")
+            assert star.status == 302u16
+            assert entry_list(.Starred, 0i64)?.len() == 1u64
+
+            let unread = http.call(.Post, "/entry/${entry.id}/read", "${cookie}Content-Type: application/x-www-form-urlencoded\r\n", "csrf=${csrf}&read=0")
+            assert unread.status == 302u16
+            assert entry_list(.Unread, 0i64)?.len() == 1u64
+
+            let search = http.call(.Get, "/search?q=Stub", cookie)
+            assert resp_text(search).contains("Hello Stub")
+
+            let counts = http.call(.Get, "/api/unread", cookie)
+            assert counts.status == 200u16
+            assert resp_text(counts).contains("\"total\":1")
+
+            let opml = http.call(.Get, "/opml/export", cookie)
+            assert opml.status == 200u16
+            assert resp_text(opml).contains("xmlUrl=\"https://stub.example.com/feed.xml\"")
+
+            let import_opml = "<opml version=\"2.0\"><body><outline text=\"New\" xmlUrl=\"https://new.example.com/rss\"/></body></opml>"
+            let imported = http.call(.Post, "/opml", "${cookie}Content-Type: application/x-www-form-urlencoded\r\n", "csrf=${csrf}&opml=${url_encode(import_opml)}")
+            assert imported.status == 302u16
+            assert feed_list()?.len() == 2u64
+        }
+    }
+}

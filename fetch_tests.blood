@@ -1,0 +1,68 @@
+/// Fetch and refresh tests for `brss` using the in-process `http.Client.Stub`.
+namespace brss;
+
+priv const RSS_BODY: str = """
+<rss version="2.0"><channel>
+  <title>Stubbed Feed</title>
+  <link>https://stub.example.com/</link>
+  <item>
+    <title>Hello Stub</title>
+    <link>https://stub.example.com/1</link>
+    <guid>stub-1</guid>
+    <description>stub summary</description>
+    <pubDate>Thu, 01 Jan 2026 12:00:00 GMT</pubDate>
+  </item>
+</channel></rss>
+"""
+
+test "refresh_feed parses a feed, stores entries, and reports errors" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let id = feed_add("https://stub.example.com/feed.xml", "", "")?
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/feed.xml", 200, RSS_BODY)
+            let r = refresh_feed(id, 5000i64)?
+            assert r.new_entries == 1u64 && r.error == ""
+            let feed = feed_get(id)? ?? FeedRow { id: 0i64, url: "", title: "", site_url: "", etag: "", last_modified: "", last_fetched_at: 0i64, last_status: 0i64, last_error: "", refresh_interval_min: 30i64 }
+            assert feed.title == "Stubbed Feed"
+            assert feed.site_url == "https://stub.example.com/"
+            assert feed.last_status == 200i64
+            assert feed.last_fetched_at == 5000i64
+            let entries = entry_list(.All, id)?
+            assert entries.len() == 1u64
+            assert entries[0].title == "Hello Stub"
+            assert entries[0].published_at == 1767268800i64
+            assert !entries[0].read
+            let again = refresh_feed(id, 6000i64)?
+            assert again.new_entries == 0u64
+            assert entry_list(.All, id)?.len() == 1u64
+        }
+    }
+}
+
+test "refresh_feed records HTTP errors without creating entries" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let id = feed_add("https://stub.example.com/bad.xml", "", "")?
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/bad.xml", 500, "oops")
+            let r = refresh_feed(id, 5000i64)?
+            assert r.error == "HTTP 500"
+            let feed = feed_get(id)? ?? FeedRow { id: 0i64, url: "", title: "", site_url: "", etag: "", last_modified: "", last_fetched_at: 0i64, last_status: 0i64, last_error: "", refresh_interval_min: 30i64 }
+            assert feed.last_error == "HTTP 500"
+            assert entry_list(.All, id)?.len() == 0u64
+        }
+    }
+}
+
+test "fetch_feed sends conditional headers and treats 304 as not modified" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/feed.xml", 304, "")
+        let out = fetch_feed("https://stub.example.com/feed.xml", "\"v1\"", "Wed, 01 Jan 2026 00:00:00 GMT")
+        assert out is .NotModified
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("if-none-match") == .Some("\"v1\"")
+        assert reqs[0].headers.get("if-modified-since") == .Some("Wed, 01 Jan 2026 00:00:00 GMT")
+    }
+}

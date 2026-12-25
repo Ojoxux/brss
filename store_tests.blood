@@ -1,0 +1,109 @@
+/// Store tests for `brss` over `sql.sqlite.Memory`.
+namespace brss;
+
+test "schema, feeds, idempotent entry upsert, read/star and unread counts" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        assert feed_list()?.len() == 0
+        let id = feed_add("https://example.com/feed.xml", "Example", "https://example.com")?
+        assert id == 1i64
+        assert feed_add("https://example.com/feed.xml", "Example 2", "")? == 1i64
+        assert feed_list()?.len() == 1u64
+        assert feed_list()?[0].title == "Example"
+
+        let e = NewEntry {
+            guid: "g1",
+            url: "https://example.com/1",
+            title: "First post",
+            author: "Ada",
+            summary: "about zebras",
+            content: "full text about zebras",
+            published_at: 1000i64,
+        }
+        entry_upsert(id, move e, 2000i64)?
+        let e2 = NewEntry {
+            guid: "g1",
+            url: "https://example.com/1",
+            title: "First post updated",
+            author: "Ada",
+            summary: "about zebras",
+            content: "full text about zebras",
+            published_at: 1000i64,
+        }
+        entry_upsert(id, move e2, 2001i64)?
+        dbg("upsert2")
+        let list = entry_list(.All, 0i64)?
+        dbg("list")
+        assert list.len() == 1u64
+        assert list[0].title == "First post updated"
+        assert !list[0].read && !list[0].starred
+        assert list[0].feed_title == "Example"
+
+        entry_set_read(list[0].id, true)?
+        assert entry_list(.Unread, 0i64)?.len() == 0u64
+        assert unread_counts()?.len() == 0u64
+        entry_set_starred(list[0].id, true)?
+        assert entry_list(.Starred, 0i64)?.len() == 1u64
+        match entry_get(list[0].id)? {
+            .Some(row) => assert row.content == "full text about zebras"
+            .None => assert false
+        }
+    }
+}
+
+test "fts5 search finds entries and ignores punctuation-only queries" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        let id = feed_add("https://example.com/a.xml", "A", "")?
+        let e = NewEntry {
+            guid: "g1",
+            url: "",
+            title: "Rust and Blood",
+            author: "",
+            summary: "compilers",
+            content: "zebras and compilers",
+            published_at: 1000i64,
+        }
+        entry_upsert(id, move e, 2000i64)?
+        let hits = search_entries("zebras", 0i64)?
+        assert hits.len() == 1u64
+        assert hits[0].title == "Rust and Blood"
+        assert search_entries("\"", 0i64)?.len() == 0u64
+        assert search_entries("   ", 0i64)?.len() == 0u64
+        assert search_entries("nonexistent", 0i64)?.len() == 0u64
+    }
+}
+
+test "session create, lookup, expiry and delete" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        session_create("tok1", "csrf1", 100i64, 200i64)?
+        match session_get("tok1", 150i64)? {
+            .Some(s) => assert s.csrf_token == "csrf1"
+            .None => assert false
+        }
+        assert session_get("tok1", 250i64)? is .None
+        session_prune(250i64)?
+        assert session_get("tok1", 150i64)? is .None
+        session_create("tok2", "csrf2", 100i64, 300i64)?
+        session_delete("tok2")?
+        assert session_get("tok2", 150i64)? is .None
+    }
+}
+
+test "user password row upserts" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        assert user_get()? is .None
+        user_set_password("h1", "s1", 10i64)?
+        match user_get()? {
+            .Some(u) => assert u.password_hash == "h1"
+            .None => assert false
+        }
+        user_set_password("h2", "s2", 20i64)?
+        match user_get()? {
+            .Some(u) => assert u.password_hash == "h2" && u.salt == "s2"
+            .None => assert false
+        }
+    }
+}

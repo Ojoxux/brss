@@ -1,0 +1,563 @@
+/// HTTP application for `brss`: server-rendered pages, login/session handling, feed management,
+/// search, OPML import/export and a JSON unread-count endpoint.
+namespace brss
+
+pub struct AppConfig {
+    pub secure_cookies: bool = false,
+    pub refresh_interval_min: i64 = 30i64,
+}
+
+pub layer App(config: AppConfig): http.App needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random } {
+    let limiter: std.sync.Shared<std.sync.Mutex<LoginLimiter>> = std.sync.Shared.new_mutex<LoginLimiter>(LoginLimiter {})
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", 0u32)?
+        b.add(.Get, "/login", 1u32)?
+        b.add(.Post, "/login", 2u32)?
+        b.add(.Post, "/logout", 3u32)?
+        b.add(.Get, "/", 4u32)?
+        b.add(.Get, "/entry/{id}", 5u32)?
+        b.add(.Post, "/entry/{id}/read", 6u32)?
+        b.add(.Post, "/entry/{id}/star", 7u32)?
+        b.add(.Get, "/search", 8u32)?
+        b.add(.Get, "/feeds", 9u32)?
+        b.add(.Post, "/feeds", 10u32)?
+        b.add(.Post, "/feeds/{id}/delete", 11u32)?
+        b.add(.Post, "/feeds/{id}/refresh", 12u32)?
+        b.add(.Get, "/opml", 13u32)?
+        b.add(.Post, "/opml", 14u32)?
+        b.add(.Get, "/api/unread", 15u32)?
+        b.add(.Get, "/opml/export", 16u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let ans: http.Response = try {
+            dispatch_app(mut req, config, limiter)?
+        } catch {
+            err => http.Response.text(500, "internal error: ${std.text.show(err)}\n"),
+        }
+        ans
+    }
+}
+
+pub fn now_secs() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000i64
+}
+
+priv fn parse_id(raw: str) -> i64 {
+    try { std.num.parse_i64(raw)? } catch {
+        std.Malformed { .. } => 0i64,
+        std.Overflow { .. } => 0i64,
+    }
+}
+
+priv fn fmt_time(secs: i64) -> str {
+    if secs <= 0i64 { return "" }
+    let dt = std.time.utc(std.time.Timestamp { ns: secs * 1_000_000_000i64 })
+    std.time.format_civil(dt, "%Y-%m-%d %H:%M")
+}
+
+priv fn query_pairs(req: http.Request) -> Vec<(str, str)> {
+    let q = std.text.from_utf8_lossy(req.query())
+    http.Form.parse(q)
+}
+
+priv fn body_pairs(req: http.Request) -> Vec<(str, str)> {
+    let b = std.text.from_utf8_lossy(req.body_bytes())
+    http.Form.parse(b)
+}
+
+priv fn qget(pairs: Vec<(str, str)>, key: str) -> str {
+    http.Form.get_cloned(pairs, key) ?? ""
+}
+
+priv fn redirect_to(loc: str) -> http.Response {
+    http.Response.text(302u16, "").with_header("Location", loc)
+}
+
+priv fn redirect_with_cookie(loc: str, set_cookie: str) -> http.Response {
+    http.Response.text(302u16, "").with_header("Location", loc).with_header("Set-Cookie", set_cookie)
+}
+
+priv fn page(title: str, body: str) -> http.Response {
+    let s = std.text.with_capacity(body.len() + 2048u64)
+    s.push("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>")
+    s.push(html.escape_text(title))
+    s.push("</title><style>")
+    s.push("body{margin:0;font:15px/1.5 system-ui,-apple-system,sans-serif;background:#0e0f12;color:#e8eaef}a{color:#7aa2ff;text-decoration:none}a:hover{text-decoration:underline}header{display:flex;gap:16px;align-items:center;padding:10px 16px;border-bottom:1px solid #272b35;background:#16181d}header .brand{font-weight:700;color:#e05252}header form{display:inline}.wrap{display:flex;min-height:calc(100vh - 45px)}nav.side{width:230px;border-right:1px solid #272b35;padding:12px;background:#14161b}main{flex:1;padding:16px;max-width:860px}ul.entries{list-style:none;padding:0;margin:0}ul.entries li{padding:10px;border-bottom:1px solid #222632}ul.entries li.unread .t{font-weight:700}.meta{font-size:12px;color:#8b92a2}.badge{background:#e05252;color:#fff;border-radius:9px;padding:0 6px;font-size:12px;margin-left:4px}input[type=text],input[type=password],textarea{background:#1c1f26;border:1px solid #333846;color:#e8eaef;padding:7px;border-radius:5px;width:100%;box-sizing:border-box}button{background:#2a2f3a;color:#e8eaef;border:1px solid #3a4050;border-radius:5px;padding:6px 11px;cursor:pointer}button:hover{background:#353b48}button.link{background:none;border:none;color:#7aa2ff;padding:0;cursor:pointer}pre.content{white-space:pre-wrap;word-break:break-word;background:#14161b;border:1px solid #272b35;padding:12px;border-radius:6px}.err{color:#f7b2b7}.feed-item{padding:8px 0;border-bottom:1px solid #222632}.row{display:flex;gap:10px;align-items:center}.spacer{flex:1}")
+    s.push("</style></head><body>")
+    s.push(body)
+    s.push("<script>(function(){")
+    s.push("let last=-1;")
+    s.push("async function poll(){try{const r=await fetch('/api/unread');if(!r.ok)return;const j=await r.json();document.title=j.total>0?('('+j.total+') brss'):'brss';if(last>=0&&j.total!==last&&location.pathname==='/'){location.reload();}last=j.total;}catch(e){}}")
+    s.push("setInterval(poll,15000);poll();")
+    s.push("const links=Array.from(document.querySelectorAll('ul.entries a.t'));let cur=-1;")
+    s.push("document.addEventListener('keydown',function(e){")
+    s.push("if(e.target&&(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'))return;")
+    s.push("if(e.key==='j'&&links.length){cur=Math.min(cur+1,links.length-1);links[cur].focus();links[cur].scrollIntoView({block:'nearest'});e.preventDefault();}")
+    s.push("else if(e.key==='k'&&links.length){cur=Math.max(cur-1,0);links[cur].focus();links[cur].scrollIntoView({block:'nearest'});e.preventDefault();}")
+    s.push("else if(e.key==='/'){const q=document.querySelector('input[name=q]');if(q){q.focus();e.preventDefault();}}")
+    s.push("});")
+    s.push("})();</script>")
+    s.push("</body></html>")
+    http.Response.html(200u16, html.Html.raw_trusted(s))
+}
+
+priv fn current_session(req: http.Request, now: i64) -> Option<SessionRow> needs { sql.Db } fails { sql.Error } {
+    let cookie = req.header("cookie")
+    let token = session_from_cookie(cookie) ?? return .None
+    session_lookup(token, now)?
+}
+
+priv fn nav_bar(csrf: str) -> str {
+    let s = std.text.with_capacity(512u64)
+    s.push("<header><span class=\"brand\">brss</span><a href=\"/\">Inbox</a><a href=\"/feeds\">Feeds</a><a href=\"/search\">Search</a><a href=\"/opml\">OPML</a><span class=\"spacer\"></span>")
+    s.push("<form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"csrf\" value=\"")
+    s.push(html.escape_attr(csrf))
+    s.push("\"><button class=\"link\" type=\"submit\">Logout</button></form></header>")
+    s
+}
+
+priv fn render_login(error: str) -> http.Response {
+    let body = std.text.with_capacity(700u64)
+    body.push("<main style=\"max-width:380px;margin:60px auto\"><h1>brss login</h1>")
+    if error.len() != 0 {
+        body.push("<p class=\"err\">")
+        body.push(html.escape_text(error))
+        body.push("</p>")
+    }
+    body.push("<form method=\"post\" action=\"/login\"><label>Password<br><input type=\"password\" name=\"password\" autofocus required></label><p><button type=\"submit\">Sign in</button></p></form></main>")
+    page("Login", body)
+}
+
+priv fn render_feed_nav(feeds: Vec<FeedRow>, counts: Vec<CountRow>, current_feed: i64, view: str) -> str {
+    let s = std.text.with_capacity(feeds.len() * 96u64 + 512u64)
+    s.push("<nav class=\"side\"><p><a href=\"/?view=all\">All</a> <a href=\"/?view=unread\">Unread</a> <a href=\"/?view=starred\">Starred</a></p>")
+    for f in feeds {
+        let n = 0i64
+        for c in counts { if c.feed_id == f.id { n = c.n } }
+        let title = if f.title.len() != 0 { f.title.clone() } else { f.url.clone() }
+        let active = if current_feed == f.id { " style=\"font-weight:700\"" } else { "" }
+        s.push("<div class=\"feed-item\"><a href=\"/?feed=${f.id}&view=${html.escape_attr(view)}\"${active}>")
+        s.push(html.escape_text(title))
+        s.push("</a>")
+        if n > 0i64 {
+            s.push("<span class=\"badge\">${n}</span>")
+        }
+        s.push("</div>")
+    }
+    s.push("</nav>")
+    s
+}
+
+priv fn render_entry_list(entries: Vec<EntryListRow>, heading: str) -> str {
+    let s = std.text.with_capacity(entries.len() * 220u64 + 256u64)
+    s.push("<h1>")
+    s.push(html.escape_text(heading))
+    s.push("</h1><ul class=\"entries\">")
+    for e in entries {
+        let cls = if e.read { "" } else { " class=\"unread\"" }
+        s.push("<li${cls}><div><a class=\"t\" href=\"/entry/${e.id}\">")
+        s.push(html.escape_text(e.title))
+        s.push("</a></div><div class=\"meta\">")
+        s.push(html.escape_text(e.feed_title))
+        s.push(" &middot; ")
+        s.push(fmt_time(e.published_at))
+        if e.starred { s.push(" &middot; &#9733;") }
+        s.push("</div>")
+        if e.summary.len() != 0 {
+            s.push("<div class=\"meta\">")
+            let sum = e.summary.clone()
+            if sum.len() > 220u64 { sum = sum[0u64..sum.floor_char_boundary(220u64)].clone() }
+            s.push(html.escape_text(sum))
+            s.push("</div>")
+        }
+        s.push("</li>")
+    }
+    s.push("</ul>")
+    s
+}
+
+priv fn parse_view(raw: str) -> EntryView {
+    if raw == "unread" { return .Unread }
+    if raw == "starred" { return .Starred }
+    .All
+}
+
+priv fn view_name(v: EntryView) -> str {
+    match v {
+        .All => "all"
+        .Unread => "unread"
+        .Starred => "starred"
+    }
+}
+
+priv fn handle_inbox(req: http.Request, sess: SessionRow, now: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let pairs = query_pairs(req)
+    let view = parse_view(qget(pairs, "view"))
+    let feed_id: i64 = parse_id(qget(pairs, "feed"))
+    let feeds = feed_list()?
+    let counts = unread_counts()?
+    let entries = entry_list(view, feed_id)?
+    let body = std.text.with_capacity(entries.len() * 256u64 + feeds.len() * 128u64 + 1024u64)
+    body.push(nav_bar(sess.csrf_token.clone()))
+    body.push("<div class=\"wrap\">")
+    body.push(render_feed_nav(feeds.clone(), counts, feed_id, view_name(view)))
+    body.push("<main>")
+    let heading = if feed_id > 0i64 {
+        let t = "Entries"
+        for f in feeds { if f.id == feed_id { t = if f.title.len() != 0 { f.title.clone() } else { f.url.clone() } } }
+        t
+    } else { match view { .Unread => "Unread", .Starred => "Starred", .All => "All entries" } }
+    body.push(render_entry_list(entries, heading))
+    body.push("</main></div>")
+    page("brss", body)
+}
+
+priv fn handle_entry(req: http.Request, sess: SessionRow, id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let row = match entry_get(id)? {
+        .Some(r) => r
+        .None => return page("Not found", "<main><p>Entry not found. <a href=\"/\">Back</a></p></main>"),
+    }
+    entry_set_read(id, true)?
+    let body = std.text.with_capacity(row.content.len() + 2048u64)
+    body.push(nav_bar(sess.csrf_token.clone()))
+    body.push("<div class=\"wrap\"><main><p><a href=\"/\">&larr; Inbox</a></p><h1>")
+    body.push(html.escape_text(row.title))
+    body.push("</h1><div class=\"meta\">")
+    body.push(html.escape_text(row.feed_title))
+    if row.author.len() != 0 {
+        body.push(" &middot; ")
+        body.push(html.escape_text(row.author))
+    }
+    body.push(" &middot; ")
+    body.push(fmt_time(row.published_at))
+    body.push("</div><p class=\"row\">")
+    if row.url.len() != 0 && html.is_safe_url(row.url.clone()) {
+        body.push("<a href=\"")
+        body.push(html.escape_attr(row.url.clone()))
+        body.push("\" rel=\"noopener noreferrer\" target=\"_blank\">Open original &rarr;</a>")
+    }
+    body.push("<span class=\"spacer\"></span><form method=\"post\" action=\"/entry/${row.id}/star\"><input type=\"hidden\" name=\"csrf\" value=\"")
+    body.push(html.escape_attr(sess.csrf_token.clone()))
+    body.push("\"><input type=\"hidden\" name=\"starred\" value=\"")
+    body.push(if row.starred { "0" } else { "1" })
+    body.push("\"><button type=\"submit\">")
+    body.push(if row.starred { "Unstar" } else { "Star" })
+    body.push("</button></form><form method=\"post\" action=\"/entry/${row.id}/read\"><input type=\"hidden\" name=\"csrf\" value=\"")
+    body.push(html.escape_attr(sess.csrf_token.clone()))
+    body.push("\"><input type=\"hidden\" name=\"read\" value=\"0\"><button type=\"submit\">Mark unread</button></form></p><pre class=\"content\">")
+    let text = if row.content.len() != 0 { row.content.clone() } else { row.summary.clone() }
+    body.push(html.escape_text(text))
+    body.push("</pre></main></div>")
+    page(row.title.clone(), body)
+}
+
+priv fn handle_search(req: http.Request, sess: SessionRow) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let pairs = query_pairs(req)
+    let q = qget(pairs, "q")
+    let hits = search_entries(q.clone(), 0i64)?
+    let body = std.text.with_capacity(hits.len() * 256u64 + 1024u64)
+    body.push(nav_bar(sess.csrf_token.clone()))
+    body.push("<div class=\"wrap\"><main><h1>Search</h1><form method=\"get\" action=\"/search\"><input type=\"text\" name=\"q\" value=\"")
+    body.push(html.escape_attr(q.clone()))
+    body.push("\" placeholder=\"Search entries\"> <button type=\"submit\">Search</button></form>")
+    if q.len() != 0 {
+        body.push(render_entry_list(hits, "${hits.len()} result(s) for \"${q}\""))
+    }
+    body.push("</main></div>")
+    page("Search", body)
+}
+
+priv fn handle_feeds_page(req: http.Request, sess: SessionRow) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let pairs = query_pairs(req)
+    let feeds = feed_list()?
+    let body = std.text.with_capacity(feeds.len() * 512u64 + 2048u64)
+    body.push(nav_bar(sess.csrf_token.clone()))
+    body.push("<div class=\"wrap\"><main><h1>Feeds</h1>")
+    if qget(pairs, "msg").len() != 0 {
+        body.push("<p>")
+        body.push(html.escape_text(qget(pairs, "msg")))
+        body.push("</p>")
+    }
+    let csrf_attr = html.escape_attr(sess.csrf_token.clone())
+    body.push("<form method=\"post\" action=\"/feeds\" class=\"row\"><input type=\"hidden\" name=\"csrf\" value=\"")
+    body.push(csrf_attr.clone())
+    body.push("\"><input type=\"text\" name=\"url\" placeholder=\"https://example.com/feed.xml\" required><button type=\"submit\">Add feed</button></form><h2>Subscriptions</h2>")
+    for f in feeds {
+        body.push("<div class=\"feed-item\"><div class=\"row\"><strong>")
+        body.push(html.escape_text(if f.title.len() != 0 { f.title.clone() } else { f.url.clone() }))
+        body.push("</strong><span class=\"spacer\"></span><form method=\"post\" action=\"/feeds/${f.id}/refresh\"><input type=\"hidden\" name=\"csrf\" value=\"")
+        body.push(csrf_attr.clone())
+        body.push("\"><button type=\"submit\">Refresh</button></form><form method=\"post\" action=\"/feeds/${f.id}/delete\"><input type=\"hidden\" name=\"csrf\" value=\"")
+        body.push(csrf_attr.clone())
+        body.push("\"><button type=\"submit\">Delete</button></form></div><div class=\"meta\">")
+        body.push(html.escape_text(f.url.clone()))
+        if f.last_fetched_at > 0i64 {
+            body.push(" &middot; fetched ")
+            body.push(fmt_time(f.last_fetched_at))
+        }
+        if f.last_status > 0i64 {
+            body.push(" &middot; HTTP ${f.last_status}")
+        }
+        if f.last_error.len() != 0 {
+            body.push(" <span class=\"err\">")
+            body.push(html.escape_text(f.last_error.clone()))
+            body.push("</span>")
+        }
+        body.push("</div></div>")
+    }
+    body.push("</main></div>")
+    page("Feeds", body)
+}
+
+priv fn handle_opml_page(req: http.Request, sess: SessionRow) -> http.Response {
+    let pairs = query_pairs(req)
+    let body = std.text.with_capacity(2048u64)
+    body.push(nav_bar(sess.csrf_token.clone()))
+    body.push("<div class=\"wrap\"><main><h1>OPML</h1><p><a href=\"/opml/export\">Export subscriptions as OPML</a></p>")
+    if qget(pairs, "msg").len() != 0 {
+        body.push("<p>")
+        body.push(html.escape_text(qget(pairs, "msg")))
+        body.push("</p>")
+    }
+    body.push("<h2>Import OPML</h2><form method=\"post\" action=\"/opml\"><input type=\"hidden\" name=\"csrf\" value=\"")
+    body.push(html.escape_attr(sess.csrf_token.clone()))
+    body.push("\"><textarea name=\"opml\" rows=\"10\" placeholder=\"Paste OPML XML here\"></textarea><p><button type=\"submit\">Import</button></p></form></main></div>")
+    page("OPML", body)
+}
+
+priv fn handle_opml_export() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let text = opml_export(feed_list()?)
+    http.Response.text(200u16, text).with_header("Content-Type", "text/x-opml; charset=utf-8").with_header("Content-Disposition", "attachment; filename=\"brss.opml\"")
+}
+
+priv fn handle_add_feed(req: http.Request, sess: SessionRow, now: i64) -> http.Response needs { sql.Db, http.Client } fails { sql.Error } {
+    let pairs = body_pairs(req)
+    if !csrf_matches(sess.csrf_token, qget(pairs, "csrf")) {
+        return http.Response.text(403u16, "bad csrf\n")
+    }
+    let url = qget(pairs, "url").trim()
+    if url.len() == 0 || !(url.starts_with("http://") || url.starts_with("https://")) {
+        return redirect_to("/feeds?msg=Enter+an+http(s)+feed+URL")
+    }
+    let id = feed_add(url, "", "")?
+    let r = refresh_feed(id, now)?
+    let msg = if r.error.len() != 0 { "Added, but refresh failed: ${r.error}" } else { "Added and fetched ${r.new_entries} new entry(s)" }
+    redirect_to("/feeds?msg=${url_encode(msg)}")
+}
+
+priv fn url_encode(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 16u64)
+    let bytes: [u8] = s
+    for b in bytes {
+        let c = b.to_u32()
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if ok && b < 128u8 {
+            out.push_byte(b)
+        } else if c == ' ' {
+            out.push("+")
+        } else {
+            out.push("%")
+            std.enc.push_hex(mut out, [b], 1u64)
+        }
+    }
+    out
+}
+
+priv fn dispatch_app(mut req: http.Request, cfg: AppConfig, limiter: std.sync.Shared<std.sync.Mutex<LoginLimiter>>) -> http.Response needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let now = now_secs()
+    match req.route_id {
+        0u32 => http.Response.text(200u16, "ok\n"),
+        1u32 => render_login(""),
+        2u32 => {
+            let pairs = body_pairs(req)
+            let password = qget(pairs, "password")
+            let blocked = std.sync.Shared.with_mutex(limiter, { mut l => limiter_blocked(mut l, now) })
+            if blocked {
+                return render_login("Too many failed attempts; try again later")
+            }
+            let user = match user_get()? {
+                .Some(u) => u
+                .None => return render_login("No password configured; run brss --set-password"),
+            }
+            if !verify_password(password, user.password_hash, user.salt) {
+                std.sync.Shared.with_mutex(limiter, { mut l => limiter_record_failure(mut l, now) })
+                return render_login("Wrong password")
+            }
+            std.sync.Shared.with_mutex(limiter, { mut l => limiter_record_success(mut l) })
+            session_prune(now)?
+            let s = match create_session(now)? {
+                .Some(v) => v
+                .None => return render_login("Could not create session"),
+            }
+            let cookie = cookie_value(s.token, cfg.secure_cookies) ?? ""
+            redirect_with_cookie("/", cookie)
+        },
+        3u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return redirect_to("/login"),
+            }
+            let pairs = body_pairs(req)
+            if csrf_matches(sess.csrf_token.clone(), qget(pairs, "csrf")) {
+                session_delete(sess.token_hash.clone())?
+            }
+            let cookie = clear_cookie_value(cfg.secure_cookies) ?? ""
+            redirect_with_cookie("/login", cookie)
+        },
+        4u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return redirect_to("/login"),
+            }
+            handle_inbox(req, sess, now)?
+        },
+        5u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return redirect_to("/login"),
+            }
+            let id: i64 = parse_id(req.param(0) ?? "")
+            handle_entry(req, sess, id)?
+        },
+        6u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return redirect_to("/login"),
+            }
+            let pairs = body_pairs(req)
+            if !csrf_matches(sess.csrf_token, qget(pairs, "csrf")) {
+                return http.Response.text(403u16, "bad csrf\n")
+            }
+            let id: i64 = parse_id(req.param(0) ?? "")
+            let read = qget(pairs, "read") != "0"
+            entry_set_read(id, read)?
+            redirect_to("/")
+        },
+        7u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return redirect_to("/login"),
+            }
+            let pairs = body_pairs(req)
+            if !csrf_matches(sess.csrf_token, qget(pairs, "csrf")) {
+                return http.Response.text(403u16, "bad csrf\n")
+            }
+            let id: i64 = parse_id(req.param(0) ?? "")
+            let starred = qget(pairs, "starred") == "1"
+            entry_set_starred(id, starred)?
+            redirect_to("/entry/${id}")
+        },
+        8u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return redirect_to("/login"),
+            }
+            handle_search(req, sess)?
+        },
+        9u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return redirect_to("/login"),
+            }
+            handle_feeds_page(req, sess)?
+        },
+        10u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return redirect_to("/login"),
+            }
+            handle_add_feed(req, sess, now)?
+        },
+        11u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return redirect_to("/login"),
+            }
+            let pairs = body_pairs(req)
+            if !csrf_matches(sess.csrf_token, qget(pairs, "csrf")) {
+                return http.Response.text(403u16, "bad csrf\n")
+            }
+            let id: i64 = parse_id(req.param(0) ?? "")
+            feed_remove(id)?
+            redirect_to("/feeds?msg=Feed+deleted")
+        },
+        12u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return redirect_to("/login"),
+            }
+            let pairs = body_pairs(req)
+            if !csrf_matches(sess.csrf_token, qget(pairs, "csrf")) {
+                return http.Response.text(403u16, "bad csrf\n")
+            }
+            let id: i64 = parse_id(req.param(0) ?? "")
+            let r = refresh_feed(id, now)?
+            let msg = if r.error.len() != 0 { "Refresh failed: ${r.error}" } else { "Refreshed: ${r.new_entries} new entry(s)" }
+            redirect_to("/feeds?msg=${url_encode(msg)}")
+        },
+        13u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return redirect_to("/login"),
+            }
+            let _ = sess
+            handle_opml_export()?
+        },
+        14u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return redirect_to("/login"),
+            }
+            let pairs = body_pairs(req)
+            if !csrf_matches(sess.csrf_token, qget(pairs, "csrf")) {
+                return http.Response.text(403u16, "bad csrf\n")
+            }
+            let text = qget(pairs, "opml")
+            let list = match opml_parse_urls(std.bytes.of_str(text).view_of()) {
+                .Ok(v) => v
+                .Err(_) => return redirect_to("/opml?msg=Malformed+OPML"),
+            }
+            let added = 0u64
+            for item in list {
+                let before = feed_list()?.len()
+                let _ = feed_add(item.url.clone(), item.title.clone(), "")?
+                if feed_list()?.len() > before { added += 1u64 }
+            }
+            redirect_to("/opml?msg=Imported+${added}+feed(s)")
+        },
+        15u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return http.Response.text(401u16, "unauthorized\n"),
+            }
+            let _ = sess
+            let counts = unread_counts()?
+            let total = 0i64
+            let out = std.text.with_capacity(256u64)
+            out.push("{\"total\":")
+            for c in counts { total += c.n }
+            std.text.push_i64(mut out, total)
+            out.push(",\"feeds\":[")
+            let first = true
+            for c in counts {
+                if !first { out.push(",") }
+                first = false
+                out.push("{\"feed_id\":${c.feed_id},\"unread\":${c.n}}")
+            }
+            out.push("]}")
+            http.Response.text(200u16, out).with_content_type("application/json")
+        },
+        16u32 => {
+            let sess = match current_session(req, now)? {
+                .Some(s) => s
+                .None => return redirect_to("/login"),
+            }
+            let _ = sess
+            handle_opml_export()?
+        },
+        _ => http.Response.text(404u16, "not found\n"),
+    }
+}
